@@ -1,3 +1,12 @@
+# Release workflow of BungAku-Theme: build the zip, GATE it with BungAku-Lab, publish only if the gate passed, then verify
+# the published asset. Based on the lab's templates/workflows/release-gate.yml; the gate, publish and verify jobs are the
+# template's (tests/release-template/same-jobs.sh in the lab proves it); only the build job is the theme's own.
+# Update the lab version with: bin/pin-lab vX.Y.Z .github/workflows/release-zip.yml .github/workflows/lab.yml   (run in the lab repo)
+#
+# A failed gate means no release is published; the tag stays. Fix the problem, delete the tag and tag again.
+# Run it by hand with publish = false for a dry run: it builds and gates the zip and publishes nothing.
+# Run it by hand with gate = advisory only when the lab itself is broken: it then publishes even though the gate failed,
+# and says so in the run summary. A tag push always enforces the gate.
 name: Build & Attach Release Zip
 
 on:
@@ -9,13 +18,27 @@ on:
       tag:
         description: 'Existing tag to (re)build and publish a zip for, e.g. v1.7.50'
         required: true
+      publish:
+        description: false = dry run, nothing is published
+        type: boolean
+        default: true
+      gate:
+        description: enforce, or advisory (publish even if the gate failed; for a broken lab only)
+        type: choice
+        options:
+          - enforce
+          - advisory
+        default: enforce
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-attach:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
+      previous: ${{ steps.previous.outputs.name }}
     steps:
       - name: Resolve tag name and version number
         id: tag
@@ -28,6 +51,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.tag.outputs.name }}
+          fetch-depth: 0
+
+      - name: Find the previous tag (the gate compares against that release)
+        id: previous
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          # nearest earlier tag; empty on the first release (the gate then skips the parity suite)
+          echo "name=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
 
       - name: Assemble clean theme folder
         run: |
@@ -56,9 +88,70 @@ jobs:
           cd build
           zip -r "bungaku-theme-${{ steps.tag.outputs.name }}.zip" bungaku-theme
 
-      - name: Create or update the release and attach the zip
-        uses: softprops/action-gh-release@v2
+      - name: Keep the zip for the gate and the release
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
+          name: release-zip
+          path: build/*.zip
+          retention-days: 14
+
+  gate:
+    needs: build
+    uses: bungakku/BungAku-Lab/.github/workflows/check.yml@70d049cd0383a83b423683679e88dea8785ac56b # v1.1.0
+    with:
+      target: bungaku-theme
+      mode: release
+      checkout: true
+      source-ref: ${{ needs.build.outputs.tag }}
+      ref: ${{ needs.build.outputs.tag }}
+      zip-artifact: release-zip
+      base-tag: ${{ needs.build.outputs.previous }}
+
+  publish:
+    needs: [build, gate]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && github.event.inputs.publish != 'false' &&
+      (needs.gate.result == 'success' || (github.event_name == 'workflow_dispatch' && github.event.inputs.gate == 'advisory')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Say so when the gate was bypassed
+        if: ${{ needs.gate.result != 'success' }}
+        env:
+          GATE: ${{ needs.gate.result }}
+        run: |
+          echo "::warning::Published without a passing gate (advisory mode); gate result: $GATE"
+          echo "### Published WITHOUT a passing gate (advisory mode). Gate result: $GATE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-zip
+          path: build
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: lab-report
+          path: report
+      - name: Name the report after the release
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          # not a .zip: the theme updater takes the first .zip asset of a release
+          [ -f report/lab-report.json ] && cp report/lab-report.json "report/lab-report-${TAG}.json" || echo "no report to attach"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
           generate_release_notes: true
-          files: build/bungaku-theme-${{ steps.tag.outputs.name }}.zip
+          files: |
+            build/*.zip
+            report/lab-report-${{ needs.build.outputs.tag }}.json
+
+  verify:
+    needs: [build, publish]
+    # runs after every publish, also an advisory one (the implicit success() would skip it when the gate had failed)
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    uses: bungakku/BungAku-Lab/.github/workflows/verify.yml@70d049cd0383a83b423683679e88dea8785ac56b # v1.1.0
+    with:
+      target: bungaku-theme
+      tag: ${{ needs.build.outputs.tag }}
+      zip-artifact: release-zip
